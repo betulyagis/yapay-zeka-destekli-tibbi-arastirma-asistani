@@ -65,3 +65,7 @@ streamlit run app.py
 
 Bu uygulama bilimsel araştırmaları ve literatür inceleme süreçlerini desteklemek amacıyla geliştirilmiştir.
 Tanı koyma, tedavi önerme veya profesyonel tıbbi karar verme amacı taşımaz.
+
+Proje ekibi:
+Elifnaz Düzce
+Betül yağış
