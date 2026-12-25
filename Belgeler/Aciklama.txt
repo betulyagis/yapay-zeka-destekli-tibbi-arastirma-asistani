@@ -1,1 +1,1 @@
-
+Bu klasörde Yapay Zekâ Destekli Tıbbi Araştırma Asistanı projesinin sonuç ve test değerlendirme raporu bulunmaktadır.
