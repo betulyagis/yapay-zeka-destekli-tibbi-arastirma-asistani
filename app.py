@@ -3,9 +3,250 @@ import streamlit as st
 import requests
 from dotenv import load_dotenv
 import os
+import re
+import math
+from collections import Counter
+import json
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
 load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+def metni_parcalara_ayir(metin, parca_boyutu=1500, cakisma=300):
+    parcalar = []
+
+    sayfalar = re.split(r"\[PDF SAYFA\s+(\d+)\]", metin)
+
+    for i in range(1, len(sayfalar), 2):
+        sayfa_no = sayfalar[i]
+        sayfa_metni = sayfalar[i + 1].strip()
+
+        paragraflar = re.split(r"\n\s*\n", sayfa_metni)
+
+        mevcut_parca = ""
+
+        for paragraf in paragraflar:
+            paragraf = paragraf.strip()
+
+            if not paragraf:
+                continue
+
+            # Paragraf hedef boyuttan uzunsa cümlelere ayır.
+            if len(paragraf) > parca_boyutu:
+                if mevcut_parca.strip():
+                    parcalar.append({
+                        "sayfa": sayfa_no,
+                        "metin": mevcut_parca.strip()
+                    })
+                    mevcut_parca = ""
+
+                paragraf = re.sub(r"\bJ\.\s*lividum\b", "J§ lividum", paragraf, flags=re.IGNORECASE)
+                cumleler = re.split(r"(?<=[.!?])\s+", paragraf)
+                cumleler = [cumle.replace("J§ lividum", "J. lividum") for cumle in cumleler]
+        
+
+                for cumle in cumleler:
+                    if len(cumle) > parca_boyutu:
+                        if mevcut_parca.strip():
+                            parcalar.append({
+                                "sayfa": sayfa_no,
+                                "metin": mevcut_parca.strip()
+                            })
+                            mevcut_parca = ""
+
+                        while len(cumle) > parca_boyutu:
+                            kesim = cumle.rfind(" ", 0, parca_boyutu)
+
+                            if kesim == -1:
+                                kesim = parca_boyutu
+
+                            parcalar.append({
+                                "sayfa": sayfa_no,
+                                "metin": cumle[:kesim].strip()
+                            })
+
+                            cumle = cumle[kesim:].strip()
+
+                    if len(mevcut_parca) + len(cumle) <= parca_boyutu:
+                        mevcut_parca += " " + cumle
+                    else:
+                        if mevcut_parca.strip():
+                            parcalar.append({
+                                "sayfa": sayfa_no,
+                                "metin": mevcut_parca.strip()
+                            })
+
+                        mevcut_parca = cumle
+
+            elif len(mevcut_parca) + len(paragraf) <= parca_boyutu:
+                mevcut_parca += "\n\n" + paragraf
+
+            else:
+                if mevcut_parca.strip():
+                    parcalar.append({
+                        "sayfa": sayfa_no,
+                        "metin": mevcut_parca.strip()
+                    })
+
+                mevcut_parca = paragraf
+
+        if mevcut_parca.strip():
+            parcalar.append({
+                "sayfa": sayfa_no,
+                "metin": mevcut_parca.strip()
+            })
+
+    return parcalar
+
+def ilgili_parcalari_bul(soru, makale_metinleri, en_iyi_sayi=8):
+    tum_parcalar = []
+
+    for makale in makale_metinleri:
+        parcalar = metni_parcalara_ayir(makale["metin"])
+
+        for parca in parcalar:
+            tum_parcalar.append({
+                "makale": makale["ad"],
+                "sayfa": parca["sayfa"],
+                "metin": parca["metin"]
+            })
+
+    if not tum_parcalar:
+        return []
+
+    # Kaynakça ağırlıklı parçaları ele
+    temiz_parcalar = []
+
+    for parca in tum_parcalar:
+        metin = parca["metin"].lower()
+
+        doi_sayisi = metin.count("doi")
+        url_sayisi = metin.count("http")
+
+        if doi_sayisi >= 2 or url_sayisi >= 2:
+            continue
+
+        temiz_parcalar.append(parca)
+
+    tum_parcalar = temiz_parcalar
+
+    if not tum_parcalar:
+        return []
+
+    metinler = [parca["metin"] for parca in tum_parcalar]
+
+    # TF-IDF puanlaması
+    vektorleyici = TfidfVectorizer(
+        ngram_range=(1, 2),
+        sublinear_tf=True
+    )
+
+    matris = vektorleyici.fit_transform(metinler + [soru])
+
+    tfidf_skorlari = cosine_similarity(
+        matris[-1],
+        matris[:-1]
+    ).flatten()
+
+    # BM25 puanlaması
+    def kelimelere_ayir(metin):
+        return re.findall(r"\b\w+\b", metin.lower())
+
+    belgeler = [kelimelere_ayir(metin) for metin in metinler]
+    sorgu_kelimeleri = kelimelere_ayir(soru)
+
+    belge_sayisi = len(belgeler)
+
+    ortalama_uzunluk = (
+        sum(len(belge) for belge in belgeler) / belge_sayisi
+    )
+
+    kelime_sayilari = [Counter(belge) for belge in belgeler]
+
+    belge_frekanslari = Counter()
+
+    for belge in belgeler:
+        belge_frekanslari.update(set(belge))
+
+    bm25_skorlari = []
+
+    k1 = 1.5
+    b = 0.75
+
+    for i, belge in enumerate(belgeler):
+        skor = 0
+        belge_uzunlugu = len(belge)
+
+        for kelime in sorgu_kelimeleri:
+            frekans = kelime_sayilari[i][kelime]
+
+            if frekans == 0:
+                continue
+
+            df = belge_frekanslari[kelime]
+
+            idf = math.log(
+                1 + (belge_sayisi - df + 0.5) / (df + 0.5)
+            )
+
+            pay = frekans * (k1 + 1)
+
+            payda = frekans + k1 * (
+                1 - b + b * belge_uzunlugu / ortalama_uzunluk
+            )
+
+            skor += idf * (pay / payda)
+
+        bm25_skorlari.append(skor)
+
+    bm25_skorlari = __import__("numpy").array(bm25_skorlari)
+
+    # İki yöntemin puanlarını birleştir
+    tfidf_max = max(tfidf_skorlari) if len(tfidf_skorlari) else 0
+    bm25_max = max(bm25_skorlari) if len(bm25_skorlari) else 0
+
+    if tfidf_max > 0:
+        tfidf_skorlari = tfidf_skorlari / tfidf_max
+
+    if bm25_max > 0:
+        bm25_skorlari = bm25_skorlari / bm25_max
+
+    toplam_skorlar = (
+        0.5 * tfidf_skorlari +
+        0.5 * bm25_skorlari
+    )
+
+    sirali_indeksler = toplam_skorlar.argsort()[::-1]
+
+    secilen_parcalar = []
+
+    for indeks in sirali_indeksler:
+        if toplam_skorlar[indeks] < 0.03:
+            continue
+
+        yeni_metin = tum_parcalar[indeks]["metin"]
+
+        tekrar = False
+
+        for secilen in secilen_parcalar:
+            benzerlik = cosine_similarity(
+                vektorleyici.transform([yeni_metin]),
+                vektorleyici.transform([secilen["metin"]])
+            )[0][0]
+
+            if benzerlik > 0.85:
+                tekrar = True
+                break
+
+        if not tekrar:
+            secilen_parcalar.append(tum_parcalar[indeks])
+
+        if len(secilen_parcalar) >= en_iyi_sayi:
+            break
+
+    return secilen_parcalar
 
 st.set_page_config(
     page_title="Yapay Zekâ Destekli Tıbbi Araştırma Asistanı",
@@ -55,7 +296,10 @@ def gemini_analiz_et(metin):
             "parts": [{
                 "text": metin
             }]
-        }]
+        }],
+        "generationConfig": {
+            "responseMimeType": "application/json"
+        }
     }
 
     cevap = requests.post(
@@ -69,6 +313,34 @@ def gemini_analiz_et(metin):
 
     sonuc = cevap.json()
     return sonuc["candidates"][0]["content"]["parts"][0]["text"]
+
+def metni_normalize_et(metin):
+    return re.sub(r"\s+", " ", str(metin)).strip().casefold()
+
+
+def iddialari_dogrula(iddialar, ilgili_parcalar):
+    for iddia in iddialar:
+        kaynak = str(iddia.get("makale", ""))
+        sayfa = str(iddia.get("sayfa", ""))
+        alinti = metni_normalize_et(iddia.get("alinti", ""))
+
+        dogrulandi = False
+
+        for parca in ilgili_parcalar:
+            if (
+                kaynak == parca["makale"]
+                and sayfa == str(parca["sayfa"])
+                and alinti
+                and alinti in metni_normalize_et(parca["metin"])
+            ):
+                dogrulandi = True
+                break
+
+        iddia["durum"] = (
+            "DOĞRULANDI" if dogrulandi else "DOĞRULANAMADI"
+        )
+
+    return iddialar
 
 
 import xml.etree.ElementTree as ET
@@ -498,11 +770,28 @@ MAKALELER:
 
         st.divider()
 
+    if "son_secilen_parcalar" in st.session_state:
+        with st.expander("Yapay zekâya gönderilen makale bölümlerini kontrol et"):
+            for sira, parca in enumerate(
+                st.session_state.son_secilen_parcalar, start=1
+        ):
+                st.markdown(
+                f"**Parça {sira} | {parca['makale']} | PDF Sayfa {parca['sayfa']}**"
+            )
+                st.write(parca["metin"])
+                st.divider()
+
     # Yeni soru formu
+    
     with st.form("soru_formu", clear_on_submit=True):
 
         kullanici_sorusu = st.text_area(
             "Makaleler hakkında merak ettiğiniz soruyu yazın:"
+        )
+
+        tam_metin_kullan = st.checkbox(
+            "Karşılaştırma: Makalelerin tam metnini kullan",
+            value=False
         )
 
         soruyu_gonder = st.form_submit_button("Soruyu Yanıtla")
@@ -518,30 +807,87 @@ MAKALELER:
         else:
             with st.spinner("Makaleler inceleniyor ve sorunuz yanıtlanıyor..."):
 
-                tum_makaleler = ""
+                
+                
+                if tam_metin_kullan:
 
-                for makale in makale_metinleri:
-                    tum_makaleler += (
+                    tum_makaleler = ""
+
+                    for makale in makale_metinleri:
+                        tum_makaleler += (
                         f"\n\nMAKALE ADI: {makale['ad']}\n"
-                        f"MAKALE METNİ:\n{makale['metin']}\n"
+                        f"MAKALENİN TAM METNİ:\n{makale['metin']}\n"
+                        )
+
+                    ilgili_parcalar = []
+    
+                else:
+
+                    ilgili_parcalar = ilgili_parcalari_bul(
+                        kullanici_sorusu,
+                        makale_metinleri,
+                        en_iyi_sayi=8
                     )
 
-                istem = f"""
-Sen kanıta dayalı çalışan bir tıbbi araştırma asistanısın.
+                    tum_makaleler = ""
 
-Kullanıcının sorusunu yalnızca aşağıda verilen makale
-metinlerine dayanarak yanıtla.
+                    st.session_state.son_secilen_parcalar = ilgili_parcalar
+
+                    for parca in ilgili_parcalar:
+                        tum_makaleler += (
+                            f"\n\nMAKALE ADI: {parca['makale']}\n"
+                            f"PDF SAYFA NUMARASI: {parca['sayfa']}\n"
+                            f"İLGİLİ MAKALE BÖLÜMÜ:\n{parca['metin']}\n"
+                        )
+
+
+                istem = f"""
+
+Sen, bilimsel makaleleri inceleyen kanıta dayalı bir tıbbi araştırma asistanısın.
+
+GÖREV:
+Yalnızca sana verilen makale bölümlerini kullanarak kullanıcının sorusunu yanıtla.
 
 KURALLAR:
-- Yalnızca yüklenen makalelerdeki bilgileri kullan.
+- Sadece verilen makale bölümlerindeki bilgileri kullan.
 - Makalelerde bulunmayan bilgileri uydurma.
-- Yanıtında hangi makaleden yararlandığını belirt.
-- Mümkün olduğunda PDF sayfa numarasını belirt.
-- Bulgular ile araştırmacıların yorumlarını birbirinden ayır.
-- Bilgi bulunmuyorsa bunu açıkça söyle.
+- Dış kaynaklardan bilgi ekleme.
+- Bilimsel ve anlaşılır Türkçe kullan.
+- Bulguları ve araştırmacı yorumlarını birbirinden ayır.
+- Makalelerdeki çelişkili sonuçları belirt.
 - Kesin olmayan bilgileri kesinmiş gibi sunma.
-- Türkçe ve anlaşılır bir dil kullan.
+- Bilgi bulunmuyorsa "Makalede belirtilmemiştir." yaz.
 - Tıbbi teşhis veya tedavi önerisi verme.
+- Her bilimsel iddia için doğrudan makaleden alınmış bir alıntı ver.
+- Alıntıları makaledeki ifadeye sadık kalarak aynen aktar.
+- Makale adını ve PDF sayfa numarasını verilen metinden al.
+- Kaynak veya alıntı bulamıyorsan tahmin etme.
+
+YANITLAMA BİÇİMİ:
+Yanıtını aşağıdaki JSON yapısına uygun olarak oluştur.
+JSON dışında hiçbir açıklama veya Markdown ekleme.
+
+{{
+  "yanit": "Sorunun doğrudan ve anlaşılır cevabı",
+  "iddialar": [
+    {{
+      "tur": "bulgu",
+      "metin": "Bilimsel iddia",
+      "makale": "Makale adı",
+      "sayfa": "PDF sayfa numarası",
+      "alinti": "Makaleden doğrudan alıntı"
+    }}
+  ],
+  "makalede_bulunmayanlar": [
+    "Makalelerde bulunmayan bilgiler"
+  ],
+  "kanit_degerlendirmesi": "Kanıtların soruyu ne ölçüde yanıtladığı"
+}}
+
+İddiaların türü şu değerlerden biri olmalıdır:
+- bulgu
+- arastirmaci_yorumu
+- karsilastirma
 
 KULLANICININ SORUSU:
 {kullanici_sorusu}
@@ -553,13 +899,75 @@ YÜKLENEN MAKALELER:
                 try:
                     sonuc = gemini_analiz_et(istem)
 
+                    yanit_json = json.loads(sonuc)
+
+                    
+                    if tam_metin_kullan:
+                        dogrulama_parcalari = []
+
+                        for makale in makale_metinleri:
+                            parcalar = metni_parcalara_ayir(makale["metin"])
+
+                            for parca in parcalar:
+                                parca["makale"] = makale["ad"]
+                                dogrulama_parcalari.append(parca)
+
+                    else:
+                        dogrulama_parcalari = ilgili_parcalar
+
+                    iddialar = iddialari_dogrula(
+                        yanit_json.get("iddialar", []),
+                        dogrulama_parcalari
+                    )  
+                       
+                    
+
+                    sonuc_gosterimi = ""
+
+                    sonuc_gosterimi += "## 📝 Doğrudan Yanıt\n\n"
+                    sonuc_gosterimi += yanit_json.get("yanit", "")
+                    sonuc_gosterimi += "\n\n---\n\n"
+
+                    sonuc_gosterimi += "## 🔬 Bilimsel Bulgular ve Kaynaklar\n\n"
+
+                    for i, iddia in enumerate(iddialar, 1):
+                        sonuc_gosterimi += f"### {i}. {iddia.get('metin', '')}\n\n"
+                        sonuc_gosterimi += (
+                            f"**İddia türü:** {iddia.get('tur', 'bulgu')}\n\n"
+                        )
+                        sonuc_gosterimi += f"> {iddia.get('alinti', '')}\n\n"
+                        sonuc_gosterimi += (
+                            f"**Kaynak:** {iddia.get('makale', '')}  \n"
+                            f"**PDF sayfası:** {iddia.get('sayfa', '')}\n\n"
+                        )
+
+                        if iddia.get("durum") == "DOĞRULANDI":
+                            sonuc_gosterimi += "✅ **Kaynak kontrolü: DOĞRULANDI**\n\n"
+                        else:
+                            sonuc_gosterimi += "⚠️ **Kaynak kontrolü: DOĞRULANAMADI**\n\n"
+
+                    sonuc_gosterimi += "---\n\n"
+                    sonuc_gosterimi += "## 📌 Makalelerde Bulunmayan Bilgiler\n\n"
+
+                    bulunmayanlar = yanit_json.get("makalede_bulunmayanlar", [])
+
+                    if bulunmayanlar:
+                        for bilgi in bulunmayanlar:
+                            sonuc_gosterimi += f"- {bilgi}\n"
+                    else:
+                        sonuc_gosterimi += "Belirtilen soruyla ilgili eksik bilgi bildirilmemiştir.\n"
+
+                    sonuc_gosterimi += "\n---\n\n"
+                    sonuc_gosterimi += "## 📊 Kanıtların Değerlendirilmesi\n\n"
+                    sonuc_gosterimi += yanit_json.get("kanit_degerlendirmesi", "")
+
                     st.session_state.soru_gecmisi.append(
-                        (kullanici_sorusu, sonuc)
+                        (kullanici_sorusu, sonuc_gosterimi)
                     )
 
                     st.rerun()
 
                 except Exception as hata:
                     st.error(
-                        f"Soru yanıtlanırken hata oluştu: {hata}"
+                        f"Yanıt oluşturulurken veya kaynaklar doğrulanırken hata oluştu: {hata}"
                     )
